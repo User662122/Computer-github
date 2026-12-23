@@ -24,7 +24,6 @@ The module is deliberately free of Flask and pyautogui imports so it can be
 unit tested without a screen.
 """
 
-import io
 import threading
 import time
 from collections import deque
@@ -370,8 +369,12 @@ class ScreenHub:
                 with self.cond:
                     want_full = self.force_full
                     self.force_full = False
-                    idle_client = (self.clients == 0 and
-                                   self.clock() - self.last_client > 30.0)
+                    # Idle is driven by last_client alone: the old
+                    # `clients == 0` condition could never become true
+                    # again because frames_since() only ever raised the
+                    # counter, so capture ran for the rest of the run
+                    # even after every viewer had gone.
+                    idle_client = self.clock() - self.last_client > 30.0
                 if idle_client:
                     # Nobody is watching: do not capture at all.
                     time.sleep(0.25)
@@ -459,7 +462,7 @@ class ScreenHub:
         deadline = time.monotonic() + timeout
         with self.cond:
             self.last_client = self.clock()
-            self.clients = max(1, self.clients)
+            self.clients = 1  # retained for diagnostics; idleness uses last_client
 
             if since <= 0:
                 # First paint: hand over the newest full frame if we have one.

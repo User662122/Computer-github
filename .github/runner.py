@@ -8,7 +8,6 @@ import glob
 import threading
 import signal
 import re
-import json
 import shutil
 import platform
 import zipfile
@@ -16,19 +15,65 @@ import pathlib
 import functools
 import math
 import ctypes
+import stat
 
 from phonefs_service import PhoneFSService, child_environment, process_options, terminate_process_tree
 import screen_delta
 
 TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN")
-ALLOWED_CHAT_ID = os.environ.get("ALLOWED_CHAT_ID")
-if ALLOWED_CHAT_ID:
-    ALLOWED_CHAT_ID = int(ALLOWED_CHAT_ID)
+
+
+def _parse_allowed_chat_id(raw):
+    """Parse ALLOWED_CHAT_ID, failing with an actionable message.
+
+    A non-numeric value (e.g. an @username pasted into the workflow input)
+    used to crash the bot at import time with a bare ValueError traceback
+    and no hint about which setting was wrong. The chat ID stays optional:
+    this does not add any authentication requirement.
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise SystemExit(
+            f"ALLOWED_CHAT_ID must be a numeric Telegram chat ID, got {raw!r}. "
+            "Copy the number (not an @username) the bot shows for your chat."
+        ) from None
+
+
+ALLOWED_CHAT_ID = _parse_allowed_chat_id(os.environ.get("ALLOWED_CHAT_ID"))
+
+# Bounds for user-supplied downloads/extractions so one message cannot
+# exhaust the ephemeral VM's memory or disk.
+MAX_TELEGRAM_DOWNLOAD_BYTES = 20 * 1024 * 1024      # Telegram bot download ceiling
+MAX_WGET_BYTES = 256 * 1024 * 1024
+MAX_UNZIP_BYTES = 1024 * 1024 * 1024
+MAX_UNZIP_MEMBERS = 10000
+MAX_INPUT_TEXT_CHARS = 10000
+
+_SECRET_ENV_EXACT = {
+    "TELEGRAM_BOT_TOKEN", "ALLOWED_CHAT_ID", "GITHUB_TOKEN", "GH_TOKEN",
+    "ACTIONS_RUNTIME_TOKEN", "ACTIONS_ID_TOKEN_REQUEST_TOKEN",
+}
+_SECRET_ENV_SUFFIXES = ("_TOKEN", "_SECRET", "_PASSWORD", "_PASSWD", "_API_KEY")
+
+
+def _is_secret_env_name(name):
+    upper = str(name).upper()
+    return upper in _SECRET_ENV_EXACT or upper.endswith(_SECRET_ENV_SUFFIXES)
+
+
+def _env_value_for_display(name, value):
+    """Redact credentials from `env` output; names stay visible for diagnosis."""
+    return "[redacted]" if _is_secret_env_name(name) else value
 
 BASE  = f"https://api.telegram.org/bot{TOKEN}"
 TICK  = chr(96) * 3
 
 current_process = None
+_current_process_lock = threading.Lock()
 livestream_proc = None
 livestream_url = None
 livestream_active = False
@@ -44,6 +89,14 @@ SCREEN_H = 1080
 
 # ---------- Telegram helpers ----------
 
+def _response_json(response):
+    """Best-effort JSON body; error responses (e.g. a proxy 502) may not be JSON."""
+    try:
+        return response.json()
+    except Exception:
+        return None
+
+
 def send_message(chat_id, text, parse_mode='Markdown'):
     try:
         if not text:
@@ -55,11 +108,18 @@ def send_message(chat_id, text, parse_mode='Markdown'):
         if parse_mode:
             payload["parse_mode"] = parse_mode
         r = requests.post(f"{BASE}/sendMessage", json=payload, timeout=15)
-        if r.status_code != 200:
-            # fallback without markdown
+        if r.status_code == 200:
+            return _response_json(r)
+        if parse_mode:
+            # Fall back without markdown, and return *that* response: the
+            # old code discarded it and called r.json() on the failed first
+            # response, losing the message when that body was not JSON.
             payload.pop("parse_mode", None)
-            requests.post(f"{BASE}/sendMessage", json=payload, timeout=15)
-        return r.json()
+            fallback = requests.post(f"{BASE}/sendMessage", json=payload, timeout=15)
+            if fallback.status_code == 200:
+                return _response_json(fallback)
+            return _response_json(fallback) or _response_json(r)
+        return _response_json(r)
     except Exception as e:
         print(f"[send error] {e}", flush=True)
 
@@ -96,33 +156,103 @@ def send_large_text(chat_id, text, prefix=""):
                 t_name = f.name
             send_document(chat_id, t_name)
             try: os.unlink(t_name)
-            except: pass
+            except Exception: pass
+        elif TICK in full:
+            # Fencing content that itself contains ``` breaks the code block;
+            # send it unfenced (send_message falls back to plain on a 400).
+            send_message(chat_id, full)
         else:
             send_message(chat_id, f"{TICK}\n{full}\n{TICK}")
     except Exception as e:
         send_message(chat_id, f"Error sending output: {e}")
 
+def _unique_destination(file_name):
+    """Return a path in the CWD that does not clobber an existing file."""
+    if os.path.exists(file_name):
+        stem, suffix = os.path.splitext(file_name)
+        for index in range(1, 1000):
+            candidate = f"{stem} ({index}){suffix}"
+            if not os.path.exists(candidate):
+                return candidate
+    return file_name
+
+
 def download_file(chat_id, file_id, file_name):
     try:
-        file_name = os.path.basename(file_name) or f"file_{int(time.time())}"
-        # sanitize
-        file_name = file_name.replace("/", "_").replace("\\", "_")
+        file_name = os.path.basename(file_name or "")
+        # sanitize: no separators, and never a bare "." / ".."
+        file_name = file_name.replace("/", "_").replace("\\", "_").strip()
+        if not file_name or file_name in (".", ".."):
+            file_name = f"file_{int(time.time())}"
         file_info = requests.get(f"{BASE}/getFile", params={"file_id": file_id}, timeout=10).json()
         if not file_info.get("ok"):
             send_message(chat_id, f"Download failed: {file_info}")
             return
         url = f"https://api.telegram.org/file/bot{TOKEN}/{file_info['result']['file_path']}"
-        data = requests.get(url, timeout=60).content
-        with open(file_name, 'wb') as f:
-            f.write(data)
-        send_message(chat_id, f"Saved `{file_name}` ({len(data)} bytes) -> `{os.path.abspath(file_name)}`")
+        destination = _unique_destination(file_name)
+        total = 0
+        oversized = False
+        with requests.get(url, timeout=60, stream=True) as response:
+            response.raise_for_status()
+            with open(destination, 'wb') as f:
+                for chunk in response.iter_content(chunk_size=64 * 1024):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_TELEGRAM_DOWNLOAD_BYTES:
+                        oversized = True
+                        break
+                    f.write(chunk)
+        if oversized:
+            try:
+                os.unlink(destination)
+            except OSError:
+                pass
+            send_message(chat_id, f"Download refused: file exceeds the {MAX_TELEGRAM_DOWNLOAD_BYTES}-byte limit.")
+            return
+        send_message(chat_id, f"Saved `{destination}` ({total} bytes) -> `{os.path.abspath(destination)}`")
     except Exception as e:
         send_message(chat_id, f"Download error: {e}")
 
-def run_command(chat_id, cmd, is_python=False):
+def _set_current_process(process):
     global current_process
+    with _current_process_lock:
+        current_process = process
+
+
+def _clear_current_process(process):
+    """Clear the global only if it still points at *this* process.
+
+    With two commands running, the first to finish used to null the global
+    even though the second was still alive, leaving terminate/input blind.
+    """
+    global current_process
+    if process is None:
+        return
+    with _current_process_lock:
+        if current_process is process:
+            current_process = None
+
+
+def _snapshot_current_process():
+    with _current_process_lock:
+        return current_process
+
+
+def _terminate_current_process():
+    """Terminate the tracked process tree. Returns True if one was running."""
+    process = _snapshot_current_process()
+    if process is None or process.poll() is not None:
+        _clear_current_process(process)
+        return False
+    terminate_process_tree(process)
+    return True
+
+
+def run_command(chat_id, cmd, is_python=False):
     def target():
-        global current_process
+        process = None
+        fname = None
         try:
             if is_python:
                 with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as f:
@@ -131,40 +261,75 @@ def run_command(chat_id, cmd, is_python=False):
                 p_cmd = [sys.executable, fname]
             else:
                 p_cmd = cmd
-                fname = None
-            # need shell=True for shell commands string, keep stdin pipe for interactive input via "input <text>"
-            current_process = subprocess.Popen(p_cmd, shell=not is_python, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.PIPE, text=True, cwd=os.getcwd(), bufsize=1)
-            out, _ = current_process.communicate(timeout=300)
-            current_process = None
-            if fname:
-                try: os.unlink(fname)
-                except: pass
+            # shell=True for shell strings; stdin pipe kept for "input <text>".
+            # process_options() puts POSIX children in their own session so
+            # terminate_process_tree() can kill the whole tree, not just the
+            # shell wrapper (which left pip/node/... orphaned).
+            process = subprocess.Popen(p_cmd, shell=not is_python, stdout=subprocess.PIPE,
+                                       stderr=subprocess.STDOUT, stdin=subprocess.PIPE,
+                                       text=True, cwd=os.getcwd(), bufsize=1,
+                                       **process_options())
+            _set_current_process(process)
+            try:
+                out, _ = process.communicate(timeout=300)
+            except subprocess.TimeoutExpired:
+                terminate_process_tree(process)
+                try:
+                    out, _ = process.communicate(timeout=5)
+                except Exception:
+                    out = ""
+                send_message(chat_id, "Command timed out after 300s and was killed.")
+                return
             res = (out or "").strip() or "(No output)"
             send_large_text(chat_id, res)
-        except subprocess.TimeoutExpired:
-            try: current_process.kill()
-            except: pass
-            current_process = None
-            send_message(chat_id, "Command timed out after 300s and was killed.")
         except Exception as e:
-            current_process = None
             send_message(chat_id, f"Error: {e}")
+        finally:
+            if fname:
+                try:
+                    os.unlink(fname)
+                except OSError:
+                    pass
+            _clear_current_process(process)
     threading.Thread(target=target, daemon=True).start()
 
 # ---------- Screenshot ----------
 def take_screenshot(chat_id, mode="normal"):
-    filename = f"screenshot_{int(time.time())}.png"
+    """Screenshot, honouring the `screen hd` / `screen low` variants.
+
+    The temp file is always removed (the old code leaked it on any error
+    and collided when two screenshots landed in the same second).
+    """
+    mode = (mode or "normal").strip().lower()
+    extension = ".jpg" if mode in ("screen hd", "hd", "screen low", "low") else ".png"
+    filename = f"screenshot_{int(time.time())}_{threading.get_ident()}{extension}"
     try:
-        import mss
-        with mss.mss() as sct:
-            # support hd / low quality variants via post-processing later if needed
-            sct.shot(output=filename)
+        if mode in ("screen hd", "hd"):
+            data, _w, _h = take_screenshot_bytes(quality=75, width=1280)
+            if data is None:
+                raise RuntimeError("capture failed")
+            with open(filename, 'wb') as f:
+                f.write(data)
+        elif mode in ("screen low", "low"):
+            data, _w, _h = take_screenshot_bytes(quality=25, width=640)
+            if data is None:
+                raise RuntimeError("capture failed")
+            with open(filename, 'wb') as f:
+                f.write(data)
+        else:
+            import mss
+            with mss.mss() as sct:
+                sct.shot(output=filename)
         send_photo(chat_id, filename)
-        if os.path.exists(filename):
-            os.remove(filename)
         send_message(chat_id, f"CWD: `{os.getcwd()}`")
     except Exception as e:
         send_message(chat_id, f"Screenshot error: {e}")
+    finally:
+        try:
+            if os.path.exists(filename):
+                os.remove(filename)
+        except OSError:
+            pass
 
 def take_screenshot_bytes(quality=40, width=854):
     """Helper for livestream: returns jpeg bytes"""
@@ -198,6 +363,45 @@ def _ensure_pyautogui():
         print(f"pyautogui import error: {e}")
         return None
 
+def _copy_text_to_clipboard(text):
+    """Copy *text* to the clipboard without shell interpolation.
+
+    The old PowerShell fallback f-stringed the user's text into a
+    shell=True command: quotes/dollar signs broke (or executed) and the
+    code reported success anyway, so Ctrl+V pasted stale clipboard
+    contents. clip.exe reads stdin and needs no quoting at all; pyperclip
+    and tkinter remain as fallbacks. Returns True only on real success.
+    """
+    try:
+        import pyperclip
+        pyperclip.copy(text)
+        return True
+    except Exception:
+        pass
+    if os.name == 'nt':
+        clip = shutil.which("clip.exe") or shutil.which("clip")
+        if clip:
+            try:
+                result = subprocess.run([clip], input=text, text=True,
+                                        capture_output=True, timeout=10,
+                                        env=child_environment())
+                if result.returncode == 0:
+                    return True
+            except Exception:
+                pass
+    try:
+        import tkinter
+        root = tkinter.Tk()
+        root.withdraw()
+        root.clipboard_clear()
+        root.clipboard_append(text)
+        root.update()
+        root.destroy()
+        return True
+    except Exception:
+        return False
+
+
 def do_type(chat_id, text, use_clipboard=False):
     """Robust typing: supports unicode, long text, special chars"""
     if not text:
@@ -211,39 +415,13 @@ def do_type(chat_id, text, use_clipboard=False):
         # For long text or unicode or if user explicitly wants clipboard
         needs_clipboard = use_clipboard or len(text) > 120 or any(ord(c) > 127 for c in text) or "\n" in text
         if needs_clipboard:
-            try:
-                # Try pyperclip first, fallback to tkinter, fallback to powershell Set-Clipboard on windows
-                copied = False
-                try:
-                    import pyperclip
-                    pyperclip.copy(text)
-                    copied = True
-                except:
-                    pass
-                if not copied:
-                    try:
-                        import tkinter
-                        r = tkinter.Tk()
-                        r.withdraw()
-                        r.clipboard_clear()
-                        r.clipboard_append(text)
-                        r.update()
-                        r.destroy()
-                        copied = True
-                    except:
-                        pass
-                if not copied and os.name == 'nt':
-                    # powershell fallback
-                    ps_cmd = f'powershell -command "Set-Clipboard -Value @\'\n{text}\n\'@"'
-                    subprocess.run(ps_cmd, shell=True)
-                    copied = True
+            if _copy_text_to_clipboard(text):
                 time.sleep(0.2)
                 pyautogui.hotkey('ctrl', 'v')
                 time.sleep(0.2)
                 send_message(chat_id, f"Pasted {len(text)} chars via clipboard")
                 return
-            except Exception as e:
-                print(f"clipboard paste fallback failed {e}, trying direct type")
+            print("clipboard copy failed for all backends, trying direct type", flush=True)
         # Direct typing with interval for reliability
         # pyautogui.write handles \n as enter? Better split
         lines = text.split("\n")
@@ -374,18 +552,18 @@ def do_mouse(chat_id, action, args_text):
             if "up" in arg_low:
                 m = re.findall(r'-?\d+', args)
                 amount = int(m[0]) if m else 500
-                pyautogui.scroll(amount)
+                pyautogui.scroll(_legacy_scroll_units(amount))
                 send_message(chat_id, f"Scrolled up {amount}")
             elif "down" in arg_low:
                 m = re.findall(r'-?\d+', args)
                 amount = int(m[0]) if m else 500
-                pyautogui.scroll(-abs(amount))
+                pyautogui.scroll(_legacy_scroll_units(-abs(amount)))
                 send_message(chat_id, f"Scrolled down {amount}")
             else:
                 m = re.findall(r'-?\d+', args)
                 if m:
                     amount = int(m[0])
-                    pyautogui.scroll(amount)
+                    pyautogui.scroll(_legacy_scroll_units(amount))
                     send_message(chat_id, f"Scrolled {amount}")
                 else:
                     send_message(chat_id, "Invalid scroll amount")
@@ -409,7 +587,7 @@ def do_clipboard(chat_id, action, text=None):
             try:
                 import pyperclip
                 copied = pyperclip.paste()
-            except:
+            except Exception:
                 pass
             if copied is None:
                 try:
@@ -422,35 +600,68 @@ def do_clipboard(chat_id, action, text=None):
                     copied = f"(clipboard unavailable: {e})"
             if os.name == 'nt' and (copied is None or "unavailable" in str(copied)):
                 try:
-                    out = subprocess.check_output("powershell -command Get-Clipboard", shell=True, text=True, timeout=5)
+                    out = subprocess.check_output(["powershell", "-NoProfile", "-Command", "Get-Clipboard"], text=True, timeout=5)
                     copied = out.strip()
-                except: pass
+                except Exception: pass
             send_large_text(chat_id, copied or "(empty)", prefix="Clipboard:\n")
         elif action == "set":
             if text is None:
                 send_message(chat_id, "Usage: `clip set <text>` or `copyclip <text>`")
                 return
-            try:
-                import pyperclip
-                pyperclip.copy(text)
+            if _copy_text_to_clipboard(text):
                 send_message(chat_id, f"Clipboard set ({len(text)} chars)")
-                return
-            except:
-                pass
-            try:
-                # fallback powershell
-                # need to handle quoting
-                safe = text.replace("'", "''")
-                subprocess.run(f"powershell -command \"Set-Clipboard -Value '{safe}'\"", shell=True)
-                send_message(chat_id, f"Clipboard set via powershell ({len(text)} chars)")
-            except Exception as e:
-                send_message(chat_id, f"Clipboard set error: {e}")
+            else:
+                send_message(chat_id, "Clipboard set failed: no clipboard backend available.")
         elif action == "clear":
             do_clipboard(chat_id, "set", "")
     except Exception as e:
         send_message(chat_id, f"Clipboard error: {e}")
 
 # ---------- File helpers ----------
+def _safe_extract_zip(archive_path, destination):
+    """Extract *archive_path* under *destination* with explicit safety checks.
+
+    zipfile already sanitizes ".." and absolute names, but it happily
+    extracts symlink entries and unbounded data (zip bombs overwriting
+    files). Validate each member here: reject absolute/traversal names
+    and symlinks, enforce member-count and total-size caps, and confirm
+    the resolved target stays inside the destination. Returns the
+    number of files written.
+    """
+    root = pathlib.Path(destination).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    written = 0
+    total_bytes = 0
+    with zipfile.ZipFile(archive_path, 'r') as z:
+        members = z.infolist()
+        if len(members) > MAX_UNZIP_MEMBERS:
+            raise ValueError(f"archive has {len(members)} members (limit {MAX_UNZIP_MEMBERS})")
+        for info in members:
+            name = info.filename.replace("\\", "/")
+            if not name:
+                continue
+            mode_word = (info.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode_word):
+                raise ValueError(f"refusing to extract symlink member: {info.filename}")
+            parts = [part for part in pathlib.PurePosixPath(name).parts if part not in ("", ".")]
+            if pathlib.PurePosixPath(name).is_absolute() or ".." in parts:
+                raise ValueError(f"refusing unsafe archive path: {info.filename}")
+            target = root.joinpath(*parts).resolve() if parts else root
+            if target != root and root not in target.parents:
+                raise ValueError(f"archive member escapes destination: {info.filename}")
+            if info.is_dir() or name.endswith("/"):
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            total_bytes += info.file_size
+            if total_bytes > MAX_UNZIP_BYTES:
+                raise ValueError(f"uncompressed size exceeds the {MAX_UNZIP_BYTES}-byte limit")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(info) as source, open(target, 'wb') as out:
+                shutil.copyfileobj(source, out, length=1024 * 1024)
+            written += 1
+    return written
+
+
 def handle_file_commands(chat_id, orig_text, text_lower):
     """Returns True if handled, else False"""
     # pwd / cwd
@@ -458,7 +669,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
         send_message(chat_id, f"CWD: `{os.getcwd()}`\nFiles: {len(os.listdir('.'))} items")
         return True
     # ls / dir / ll
-    if text_lower.startswith("ls") or text_lower.startswith("dir ") or text_lower in ("ll", "list", "files"):
+    if text_lower in ("ls", "ll", "list", "files") or text_lower.startswith(("ls ", "ls\t", "dir ", "ll ")):
         # parse path
         arg = ""
         if text_lower.startswith("ls"):
@@ -486,7 +697,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
                     typ = "DIR " if os.path.isdir(p) else "FILE"
                     size = st.st_size if os.path.isfile(p) else "-"
                     lines.append(f"{typ} {size:>10}  {it}")
-                except:
+                except Exception:
                     lines.append(f"???? {it}")
             if not lines:
                 lines = ["(empty)"]
@@ -548,7 +759,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
                 shutil.make_archive(zip_name.replace('.zip',''), 'zip', arg)
                 send_document(chat_id, zip_name.replace('.zip','') + '.zip')
                 try: os.remove(zip_name.replace('.zip','') + '.zip')
-                except: pass
+                except Exception: pass
                 return True
             send_document(chat_id, arg)
         except Exception as e:
@@ -621,7 +832,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
         try:
             toks = shlex.split(orig_text)
             src, dst = toks[1], toks[2]
-        except:
+        except Exception:
             src, dst = parts[1], parts[2]
         try:
             shutil.move(src, dst)
@@ -637,7 +848,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
                 send_message(chat_id, "Usage: `cp <src> <dst>`")
                 return True
             src, dst = toks[1], toks[2]
-        except:
+        except Exception:
             parts = orig_text.split(" ", 2)
             src, dst = parts[1], parts[2]
         try:
@@ -672,7 +883,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
             else:
                 send_message(chat_id, "Invalid write syntax")
                 return True
-        except:
+        except Exception:
             parts = rest.split(" ", 1)
             fname = parts[0]
             content = parts[1] if len(parts) > 1 else ""
@@ -699,7 +910,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
             content = rest[idx+len(fname):].lstrip()
             if not content and len(toks) > 1:
                 content = " ".join(toks[1:])
-        except:
+        except Exception:
             parts = rest.split(" ", 1)
             fname = parts[0]
             content = parts[1] if len(parts)>1 else ""
@@ -747,7 +958,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
         except Exception as e:
             send_message(chat_id, f"find error: {e}")
         return True
-    if text_lower.startswith("tree"):
+    if text_lower == "tree" or text_lower.startswith(("tree ", "tree\t")):
         arg = orig_text[4:].strip().strip('\"\'') or "."
         try:
             lines = []
@@ -768,7 +979,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
                     return
                 try:
                     items = sorted(os.listdir(p))
-                except:
+                except Exception:
                     return
                 for i, it in enumerate(items[:80]):
                     is_last = i == len(items)-1
@@ -806,10 +1017,10 @@ def handle_file_commands(chat_id, orig_text, text_lower):
                     for f in filenames:
                         fp = os.path.join(dirpath, f)
                         try: size+=os.path.getsize(fp)
-                        except: pass
+                        except Exception: pass
                     if size > 500*1024*1024: break
                 info += f"\nFolder size: {fmt(size)}"
-            except: pass
+            except Exception: pass
             send_message(chat_id, info)
         except Exception as e:
             send_message(chat_id, f"du error: {e}")
@@ -824,7 +1035,7 @@ def handle_file_commands(chat_id, orig_text, text_lower):
             toks = shlex.split(rest)
             src = toks[0]
             dst = toks[1] if len(toks)>1 else (src.rstrip('/\\') + ".zip")
-        except:
+        except Exception:
             parts = rest.split()
             src = parts[0]
             dst = parts[1] if len(parts)>1 else src + ".zip"
@@ -849,14 +1060,13 @@ def handle_file_commands(chat_id, orig_text, text_lower):
             toks = shlex.split(rest)
             src = toks[0]
             dst = toks[1] if len(toks)>1 else "."
-        except:
+        except Exception:
             parts = rest.split()
             src = parts[0]
             dst = parts[1] if len(parts)>1 else "."
         try:
-            with zipfile.ZipFile(src, 'r') as z:
-                z.extractall(dst)
-            send_message(chat_id, f"Unzipped `{src}` -> `{dst}`")
+            extracted = _safe_extract_zip(src, dst)
+            send_message(chat_id, f"Unzipped `{src}` -> `{dst}` ({extracted} files)")
         except Exception as e:
             send_message(chat_id, f"unzip error: {e}")
         return True
@@ -875,11 +1085,22 @@ def handle_file_commands(chat_id, orig_text, text_lower):
             r = requests.get(url, stream=True, timeout=60)
             r.raise_for_status()
             total = 0
+            oversized = False
             with open(out, 'wb') as f:
                 for chunk in r.iter_content(chunk_size=8192):
                     if chunk:
-                        f.write(chunk)
                         total += len(chunk)
+                        if total > MAX_WGET_BYTES:
+                            oversized = True
+                            break
+                        f.write(chunk)
+            if oversized:
+                try:
+                    os.unlink(out)
+                except OSError:
+                    pass
+                send_message(chat_id, f"Download refused: exceeds the {MAX_WGET_BYTES}-byte limit.")
+                return True
             send_message(chat_id, f"Downloaded `{out}` ({total} bytes)")
         except Exception as e:
             send_message(chat_id, f"wget error: {e}")
@@ -910,11 +1131,11 @@ def handle_system_commands(chat_id, orig_text, text_lower):
                     try:
                         rss = p.info['memory_info'].rss // (1024*1024) if p.info['memory_info'] else 0
                         lines.append(f"{p.info['pid']:>6} {rss:>5}MB {p.info['name']}")
-                    except: pass
+                    except Exception: pass
                 header = f"Top processes ({len(procs)}):\nPID   MEM   NAME\n"
                 send_large_text(chat_id, header + "\n".join(lines))
                 return True
-            except:
+            except Exception:
                 pass
             # fallback to tasklist / ps
             if os.name == 'nt':
@@ -976,25 +1197,31 @@ def handle_system_commands(chat_id, orig_text, text_lower):
                 info.append(f"Disk: {disk.total//(1024*1024*1024)}GB total, {disk.free//(1024*1024*1024)}GB free ({disk.percent}% used)")
                 boot = time.ctime(psutil.boot_time())
                 info.append(f"Boot: {boot}")
-            except:
+            except Exception:
                 pass
             try:
                 total, used, free = shutil.disk_usage(".")
                 info.append(f"Disk (shutil): {total//(1024*1024*1024)}GB total {free//(1024*1024*1024)}GB free")
-            except: pass
+            except Exception: pass
             info.append(f"Env PATH entries: {len(os.environ.get('PATH','').split(os.pathsep))}")
             send_large_text(chat_id, "\n".join(info))
         except Exception as e:
             send_message(chat_id, f"sysinfo error: {e}")
         return True
-    if text_lower.startswith("env"):
+    if text_lower == "env" or text_lower.startswith(("env ", "env\t")):
         arg = orig_text[3:].strip()
+        if arg and not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", arg):
+            # Not a variable name (e.g. the Python assignment `env = {}`):
+            # fall through so it can run as Python instead of an env lookup.
+            return False
         try:
             if arg:
                 val = os.environ.get(arg) or os.environ.get(arg.upper()) or "(not set)"
+                if _is_secret_env_name(arg):
+                    val = "[redacted]"
                 send_message(chat_id, f"`{arg}` = `{val}`")
             else:
-                lines = [f"{k}={v}" for k,v in sorted(os.environ.items())]
+                lines = [f"{k}={_env_value_for_display(k, v)}" for k, v in sorted(os.environ.items())]
                 send_large_text(chat_id, "\n".join(lines), prefix="Environment:\n")
         except Exception as e:
             send_message(chat_id, f"env error: {e}")
@@ -1007,7 +1234,7 @@ def handle_system_commands(chat_id, orig_text, text_lower):
             hrs = up // 3600
             mins = (up % 3600)//60
             send_message(chat_id, f"Uptime: {int(hrs)}h {int(mins)}m | Boot: {time.ctime(boot)}")
-        except:
+        except Exception:
             try:
                 out = subprocess.check_output("uptime", shell=True, text=True, timeout=5)
                 send_message(chat_id, out)
@@ -1060,7 +1287,7 @@ def handle_window_commands(chat_id, orig_text, text_lower):
                 if wins:
                     send_message(chat_id, "Opened Apps:\\n" + "\\n".join(wins[:80]))
                     return True
-        except: pass
+        except Exception: pass
         try:
             import pyautogui
             titles = pyautogui.getAllTitles() if hasattr(pyautogui, 'getAllTitles') else []
@@ -1068,7 +1295,7 @@ def handle_window_commands(chat_id, orig_text, text_lower):
                 filtered = [t for t in titles if t.strip()]
                 send_message(chat_id, "Windows:\\n" + "\\n".join(filtered[:80]))
                 return True
-        except: pass
+        except Exception: pass
         ui_automation(chat_id, "opened_apps")
         return True
     if text_lower.startswith("open "):
@@ -1086,7 +1313,7 @@ def handle_window_commands(chat_id, orig_text, text_lower):
             import webbrowser
             webbrowser.open(arg)
             send_message(chat_id, f"Opened browser `{arg}`")
-        except:
+        except Exception:
             try:
                 if os.name == 'nt':
                     os.startfile(arg)
@@ -1114,7 +1341,7 @@ def handle_window_commands(chat_id, orig_text, text_lower):
                             ctrl.SetFocus()
                             found = True
                             return
-                        except: pass
+                        except Exception: pass
                     for child in ctrl.GetChildren():
                         find_and_focus(child, name)
                         if found: return
@@ -1129,7 +1356,7 @@ def handle_window_commands(chat_id, orig_text, text_lower):
                             w.activate()
                             found = True
                             break
-                except: pass
+                except Exception: pass
             if found:
                 send_message(chat_id, f"Focused `{target}`")
             else:
@@ -1221,7 +1448,7 @@ def ui_automation(chat_id, action, params=None):
                             for f in files:
                                 if f.endswith('.lnk'):
                                     apps[f.replace('.lnk', '').lower()] = os.path.join(root_dir, f)
-            except:
+            except Exception:
                 pass
             if params == "list":
                 res = sorted([k.capitalize() for k in apps.keys()])
@@ -1240,7 +1467,7 @@ def ui_automation(chat_id, action, params=None):
                     try:
                         os.startfile(match) if os.path.exists(match) else subprocess.Popen(match, shell=True)
                         send_message(chat_id, f"Opening `{params}`...")
-                    except Exception as e:
+                    except Exception:
                         try: subprocess.Popen(match, shell=True); send_message(chat_id, f"Opening `{params}`...")
                         except Exception as e2: send_message(chat_id, f"Failed to open `{params}`: {e2}")
                 else:
@@ -1248,7 +1475,7 @@ def ui_automation(chat_id, action, params=None):
                     try:
                         subprocess.Popen(params, shell=True)
                         send_message(chat_id, f"Trying to open `{params}` via shell...")
-                    except:
+                    except Exception:
                         send_message(chat_id, f"Could not find app `{params}`. Try `apps` to list.")
 
         elif action == "list_buttons":
@@ -1284,7 +1511,7 @@ def ui_automation(chat_id, action, params=None):
                         else:
                             ctrl.DoubleClick()
                         return True
-                    except: pass
+                    except Exception: pass
                 for child in ctrl.GetChildren():
                     if perform_action(child, target):
                         return True
@@ -1636,6 +1863,7 @@ class _ScrollFlinger:
         with self.lock:
             self.carry_x = 0.0
             self.carry_y = 0.0
+            self.pending = []
 
     def feed(self, dx_pixels, dy_pixels, scale=1.0, reset=False):
         """Queue wheel movement for a swipe of dx/dy *desktop* pixels."""
@@ -1643,6 +1871,7 @@ class _ScrollFlinger:
             if reset:
                 self.carry_x = 0.0
                 self.carry_y = 0.0
+                self.pending = []
             try:
                 dx = float(dx_pixels or 0) * (scale or 1.0)
                 dy = float(dy_pixels or 0) * (scale or 1.0)
@@ -1690,6 +1919,10 @@ class _ScrollFlinger:
             pending, self.pending = self.pending, []
             return pending
 
+    def peek(self):
+        with self.lock:
+            return list(self.pending)
+
 
 _scroll_flinger = _ScrollFlinger()
 
@@ -1722,6 +1955,37 @@ def _wheel_units(notches):
     return count * WHEEL_UNITS_PER_NOTCH
 
 
+def _legacy_scroll_units(amount):
+    """Convert a legacy scroll *amount* to wheel units for pyautogui.scroll().
+
+    Two conventions exist in the wild and both must keep working on
+    Windows (where pyautogui forwards the value straight to mouse_event
+    dwData and only multiples of WHEEL_DELTA=120 turn the wheel):
+
+    * small values are notch counts (`scroll up 3` -> 3 notches), and
+    * large values (>= 120) are already wheel units from older callers
+      (`scroll up 500`, the HTTP {"amount": 300} form) -> round to the
+      nearest whole notch, preserving their historical magnitude.
+
+    On other platforms pyautogui takes notch/line counts, so the value is
+    passed through (capped in both cases so a stray huge number cannot
+    fling the viewport).
+    """
+    try:
+        value = int(float(amount))
+    except (TypeError, ValueError):
+        return 0
+    if not value:
+        return 0
+    if WHEEL_UNITS_PER_NOTCH == WHEEL_DELTA and abs(value) >= WHEEL_DELTA:
+        notches = int(abs(value) / WHEEL_DELTA + 0.5)
+        notches = notches if value > 0 else -notches
+    else:
+        notches = value
+    notches = max(-200, min(200, notches))
+    return _wheel_units(notches)
+
+
 def _scroll_wheel_worker(flinger):
     """Replay queued steps as wheel events, never blocking the HTTP handler.
 
@@ -1730,14 +1994,16 @@ def _scroll_wheel_worker(flinger):
     keeps the order but costs a single thread.
     """
     while True:
-        steps = flinger.take()
-        if not steps:
+        if not flinger.peek():
             time.sleep(0.004)
             continue
         pyautogui = _ensure_pyautogui()
         if not pyautogui:
+            # Keep the steps queued (take() first used to drop them on the
+            # floor whenever the backend was briefly unavailable).
             time.sleep(0.2)
             continue
+        steps = flinger.take()
         for nx, ny in steps:
             try:
                 if nx and hasattr(pyautogui, "hscroll"):
@@ -2066,7 +2332,6 @@ def create_desktop_app():
     """
     global SCREEN_W, SCREEN_H
     from flask import Flask, Response, request, jsonify
-    from werkzeug.serving import make_server
     import numpy as np
     import cv2
     import mss
@@ -2083,7 +2348,7 @@ def create_desktop_app():
             mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
             SCREEN_W = mon["width"]
             SCREEN_H = mon["height"]
-    except:
+    except Exception:
         pass
 
 
@@ -2238,15 +2503,38 @@ def create_desktop_app():
             pyautogui = _ensure_pyautogui()
             if not pyautogui:
                 return jsonify({"ok": False, "error": "pyautogui missing"})
-            # Helper to convert ratio to coords
+            # Helpers to convert ratio/absolute coords, clamped to the
+            # screen. Unclamped ratios (x_ratio=99) or NaN/inf used to reach
+            # pyautogui unchecked (or crash int()).
+            def _finite(value):
+                try:
+                    number = float(value)
+                except (TypeError, ValueError):
+                    return None
+                return number if math.isfinite(number) else None
+
+            def _ratio_coord(value, total):
+                number = _finite(value)
+                if number is None:
+                    return None
+                return max(0, min(total - 1, int(max(0.0, min(1.0, number)) * total)))
+
+            def _absolute_coord(value, total):
+                number = _finite(value)
+                if number is None:
+                    return None
+                return max(0, min(total - 1, int(number)))
+
             def to_coords(d):
                 # support both ratio and absolute
                 if "x_ratio" in d and "y_ratio" in d:
-                    x = int(float(d["x_ratio"]) * SCREEN_W)
-                    y = int(float(d["y_ratio"]) * SCREEN_H)
-                    return x, y
+                    x = _ratio_coord(d["x_ratio"], SCREEN_W)
+                    y = _ratio_coord(d["y_ratio"], SCREEN_H)
+                    return (x, y) if x is not None and y is not None else (None, None)
                 elif "x" in d and "y" in d:
-                    return int(d["x"]), int(d["y"])
+                    x = _absolute_coord(d["x"], SCREEN_W)
+                    y = _absolute_coord(d["y"], SCREEN_H)
+                    return (x, y) if x is not None and y is not None else (None, None)
                 else:
                     return None, None
             if action == "click":
@@ -2278,15 +2566,17 @@ def create_desktop_app():
             elif action == "drag":
                 x,y = to_coords(data)
                 x2 = data.get("x2_ratio")
-                y2 = data.get("y2_ratio")
-                if x is not None and x2 is not None:
-                    x2i = int(float(x2) * SCREEN_W)
-                    y2i = int(float(y2) * SCREEN_H)
+                x2i = _ratio_coord(x2, SCREEN_W) if x2 is not None else None
+                y2i = _ratio_coord(data.get("y2_ratio"), SCREEN_H) if data.get("y2_ratio") is not None else None
+                if x is not None and x2i is not None and y2i is not None:
                     pyautogui.moveTo(x,y, duration=0.05)
                     pyautogui.dragTo(x2i, y2i, duration=0.4, button='left')
                 elif "x2" in data and "y2" in data:
-                    pyautogui.moveTo(x,y, duration=0.05)
-                    pyautogui.dragTo(int(data["x2"]), int(data["y2"]), duration=0.4)
+                    x2a = _absolute_coord(data["x2"], SCREEN_W)
+                    y2a = _absolute_coord(data["y2"], SCREEN_H)
+                    if x2a is not None and y2a is not None:
+                        pyautogui.moveTo(x,y, duration=0.05)
+                        pyautogui.dragTo(x2a, y2a, duration=0.4)
                 return jsonify({"ok": True})
             elif action == "scroll":
                 # Two forms:
@@ -2316,9 +2606,9 @@ def create_desktop_app():
                 except (TypeError, ValueError):
                     amt = 0
                 if amt:
-                    pyautogui.scroll(amt)
+                    pyautogui.scroll(_legacy_scroll_units(amt))
                 return jsonify({"ok": True})
-            elif action in ("pointer", "move"):
+            elif action == "pointer":
                 # Park the pointer under the finger once per gesture (the
                 # viewer sends this on touch-down). A wheel event is
                 # delivered to the window under the pointer, so the pointer
@@ -2347,6 +2637,10 @@ def create_desktop_app():
                 return jsonify({"ok": result is not None, "percent": result})
             elif action == "type":
                 text = data.get("text", "")
+                if not isinstance(text, str):
+                    text = str(text)
+                if len(text) > MAX_INPUT_TEXT_CHARS:
+                    return jsonify({"ok": False, "error": f"text too long (max {MAX_INPUT_TEXT_CHARS} chars)"})
                 if text:
                     # use clipboard for long text via helper but here simple
                     if len(text) > 80 or any(ord(c)>127 for c in text):
@@ -2354,7 +2648,7 @@ def create_desktop_app():
                             import pyperclip
                             pyperclip.copy(text)
                             pyautogui.hotkey('ctrl','v')
-                        except:
+                        except Exception:
                             pyautogui.write(text, interval=0.005)
                     else:
                         pyautogui.write(text, interval=0.01)
@@ -2491,6 +2785,7 @@ WELCOME = (
     "- `append <file> <content>` - Append\n"
     "- `find <pattern> [path]` / `tree [path]` / `du [path]`\n"
     "- `zip <src> [dst]` / `unzip <zip> [dst]` / `wget <url> [file]`\n"
+    "- `touch <file>` / `rmdir <dir>` / `edit <file>` (show file to overwrite with `write`)\n"
     "- `cd <path>` - Change directory\n"
     "- Send any file/photo to VM to upload\n\n"
     "*🪟 Windows & Apps:*\n"
@@ -2506,8 +2801,8 @@ WELCOME = (
     "- `ps` - Processes\n"
     "- `kill <pid_or_name>` / `killall <name>`\n"
     "- `sysinfo` - CPU/RAM/Disk/OS\n"
-    "- `env [var]` / `uptime` / `ip`\n"
-    "- `clip get` / `clip set <text>` / `copyclip <text>` - Clipboard\n\n"
+    "- `env [var]` (secrets redacted) / `uptime` / `ip` / `whoami` / `date`\n"
+    "- `clip get` / `clip set <text>` / `copyclip <text>` / `clearclip` - Clipboard\n\n"
     "*💻 Shell / Code:*\n"
     "- `/<shell command>` - Run shell (e.g. `/dir`, `/pip list`)\n"
     "- `cmd <command>` / `exec <command>` - Explicit shell\n"
@@ -2519,6 +2814,309 @@ WELCOME = (
     "- Via chat: `type Hello World` writes anywhere, `press win+r` opens Run, `click 900 500` clicks\n"
 )
 
+def _handle_telegram_update(upd):
+    """Handle one Telegram update (extracted from main loop).
+
+    One bad update must not lose the rest of a fetched batch, so
+    main() calls this per update inside its own try/except.
+    """
+    msg = upd.get("message", {})
+    chat_id = msg.get("chat", {}).get("id")
+    if not chat_id or (ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID):
+        return
+    # Once remote access is claimed, protect credentials from other
+    # chats' shell/file commands too (even if chat_id was not set).
+    if livestream_chat_id is not None and chat_id != livestream_chat_id:
+        return
+
+    # file uploads -> save to VM
+    if "document" in msg:
+        download_file(chat_id, msg["document"]["file_id"], msg["document"].get("file_name", "file"))
+        return
+    elif "photo" in msg:
+        download_file(chat_id, msg["photo"][-1]["file_id"], f"photo_{int(time.time())}.jpg")
+        return
+
+    orig_text = (msg.get("text") or "").strip()
+    if not orig_text:
+        return
+    text = orig_text.lower()
+
+    # ----- Help -----
+    if text in ("/start", "/help", "help", "?", "menu"):
+        send_message(chat_id, WELCOME)
+        return
+    if text == "/stop":
+        send_message(chat_id, "Stopping bot...")
+        sys.exit(0)
+    if text in ("screen", "screenshot", "ss", "capture", "screen hd", "screen low", "screencap"):
+        take_screenshot(chat_id, mode=text)
+        return
+    if text in ("livestream status", "live status", "stream status", "livestream url", "live url", "tunnel status", "tunnel url"):
+        livestream_status(chat_id)
+        return
+    if text in ("livestream restart", "live restart", "stream restart", "restart stream", "restart livestream", "tunnel restart") or text in ("livestream reconnect", "reconnect"):
+        livestream_restart(chat_id)
+        return
+    if text in ("livestream", "live", "stream", "remote", "desktop", "vs"):
+        livestream(chat_id)
+        return
+    if text in ("stop stream", "stop livestream", "stop live", "close stream"):
+        livestream_stop(chat_id)
+        return
+    if text in ("terminate", "killtask", "stop task", "cancel"):
+        if _terminate_current_process():
+            send_message(chat_id, "Terminated running task.")
+        else:
+            send_message(chat_id, "No running task.")
+        return
+
+    # ----- Input: keyboard / mouse - prioritize these before file/system -----
+    # type / paste
+    if text.startswith("type ") or text.startswith("typepaste ") or text.startswith("paste ") or text.startswith("typefast "):
+        # preserve case
+        if text.startswith("typepaste "):
+            do_type(chat_id, orig_text[10:].strip(), use_clipboard=True)
+        elif text.startswith("paste "):
+            do_type(chat_id, orig_text[6:].strip(), use_clipboard=True)
+        elif text.startswith("typefast "):
+            do_type(chat_id, orig_text[9:].strip(), use_clipboard=True)
+        else: # type
+            do_type(chat_id, orig_text[5:].strip(), use_clipboard=False)
+        return
+    if text.startswith("key ") or text.startswith("press ") or text.startswith("hotkey ") or text.startswith("keys ") or text.startswith("key:"):
+        # extract after first space
+        if text.startswith("key "):
+            combo = orig_text[4:].strip()
+        elif text.startswith("press "):
+            combo = orig_text[6:].strip()
+        elif text.startswith("hotkey "):
+            combo = orig_text[7:].strip()
+        elif text.startswith("keys "):
+            combo = orig_text[5:].strip()
+        else:
+            combo = orig_text[4:].strip()
+        do_key(chat_id, combo)
+        return
+    # hold / release for keys
+    if text.startswith("hold ") or text.startswith("release "):
+        # hold/release via pyautogui keyDown/keyUp
+        is_hold = text.startswith("hold ")
+        key = orig_text[5:].strip() if is_hold else orig_text[8:].strip()
+        try:
+            pyautogui = _ensure_pyautogui()
+            if pyautogui:
+                if is_hold:
+                    pyautogui.keyDown(key)
+                    send_message(chat_id, f"Holding `{key}`")
+                else:
+                    pyautogui.keyUp(key)
+                    send_message(chat_id, f"Released `{key}`")
+        except Exception as e:
+            send_message(chat_id, f"hold/release error: {e}")
+        return
+    # clipboard
+    if text in ("clip get", "clipboard", "clipboard get", "pasteclip", "clip"):
+        do_clipboard(chat_id, "get")
+        return
+    if text.startswith("clip set ") or text.startswith("clipboard set ") or text.startswith("copyclip ") or text.startswith("copytext ") or text.startswith("setclip "):
+        if text.startswith("clip set "):
+            payload = orig_text[9:].strip()
+        elif text.startswith("clipboard set "):
+            payload = orig_text[14:].strip()
+        elif text.startswith("copyclip "):
+            payload = orig_text[9:].strip()
+        elif text.startswith("copytext "):
+            payload = orig_text[9:].strip()
+        else: # setclip
+            payload = orig_text[8:].strip()
+        do_clipboard(chat_id, "set", payload)
+        return
+    if text in ("clearclip", "clip clear", "clipboard clear"):
+        do_clipboard(chat_id, "clear")
+        send_message(chat_id, "Clipboard cleared")
+        return
+    # stdin to running process
+    if text.startswith("input ") or text.startswith("sendinput ") or text.startswith("stdin ") or text == "input" or text == "stdin":
+        payload = orig_text.split(" ",1)[1] if " " in orig_text else ""
+        payload = payload.replace("\\n", "\n")
+        if not payload and text in ("input", "stdin"):
+            send_message(chat_id, "Usage: `input <text>` - sends text to running process stdin (for interactive commands)")
+            return
+        running_process = _snapshot_current_process()
+        if running_process and running_process.poll() is None:
+            try:
+                if running_process.stdin:
+                    running_process.stdin.write(payload + "\n")
+                    running_process.stdin.flush()
+                    send_message(chat_id, f"Sent input to process ({len(payload)} chars)")
+                else:
+                    send_message(chat_id, "Process stdin not available")
+            except Exception as e:
+                send_message(chat_id, f"input error: {e}")
+        else:
+            send_message(chat_id, "No running interactive process. `input <text>` only works when a command is running that waits for input.")
+        return
+    # mouse commands
+    if text in ("pos", "position", "where", "mousepos", "mouse pos", "whereami mouse"):
+        do_mouse(chat_id, "pos", "")
+        return
+    if text.startswith("move ") or text.startswith("mousemove "):
+        arg = orig_text.split(" ",1)[1] if " " in orig_text else ""
+        # distinguish mouse move (coords) vs file move (file paths)
+        # mouse move is exactly two integers like "500 300"
+        tokens = arg.strip().split()
+        is_coords = len(tokens)==2 and all(tok.lstrip('-').isdigit() for tok in tokens)
+        if is_coords:
+            do_mouse(chat_id, "move", arg)
+            return
+        # else fall through to file handler (mv/move for files)
+        pass
+    if text.startswith("click ") or text == "click":
+        arg = orig_text[6:].strip() if len(orig_text) > 5 else ""
+        # detect coords vs name
+        # if arg is coords like "100 200" then mouse click, else UI automation
+        # We delegate to do_mouse which handles both, but for UI names containing numbers it may mis-handled
+        # Use heuristic: if arg contains only digits/spaces/comma and 2 numbers -> coords
+        coords = re.findall(r'-?\d+', arg)
+        if len(coords) >= 2 and re.match(r'^[\d\s,\.x]+$', arg):
+            do_mouse(chat_id, "click", arg)
+        elif arg:
+            # try to see if it's clearly coords with maybe "x"? For safety try do_mouse and fallback to UI
+            if len(coords)>=2:
+                do_mouse(chat_id, "click", arg)
+            else:
+                ui_automation(chat_id, "click", arg)
+        else:
+            do_mouse(chat_id, "click", "")
+        return
+    if text.startswith("rclick") or text.startswith("rightclick") or text.startswith("right click"):
+        # extract args after keyword
+        arg_orig = ""
+        if " " in orig_text:
+            # find first space
+            arg_orig = orig_text.split(" ",1)[1]
+            # For "right click ..." need to handle "right click 100 200" -> orig_text after "right click "
+            if text.startswith("right click"):
+                arg_orig = orig_text[12:].strip()
+            elif text.startswith("rightclick"):
+                arg_orig = orig_text[11:].strip()
+            elif text.startswith("rclick"):
+                arg_orig = orig_text[7:].strip()
+        do_mouse(chat_id, "rclick", arg_orig)
+        return
+    if text.startswith("double click ") or text.startswith("doubleclick ") or text.startswith("dclick ") or text.startswith("dblclick "):
+        if text.startswith("double click "):
+            arg = orig_text[13:].strip()
+        elif text.startswith("doubleclick "):
+            arg = orig_text[12:].strip()
+        elif text.startswith("dclick "):
+            arg = orig_text[7:].strip()
+        else:
+            arg = orig_text[9:].strip()
+        do_mouse(chat_id, "doubleclick", arg)
+        return
+    if text.startswith("drag "):
+        arg = orig_text[5:].strip()
+        do_mouse(chat_id, "drag", arg)
+        return
+    if text.startswith("scroll ") or text.startswith("wheel ") or text == "scroll" or text == "wheel":
+        arg = orig_text.split(" ",1)[1] if " " in orig_text else ""
+        do_mouse(chat_id, "scroll", arg)
+        return
+    if text == "zoom" or text.startswith("zoom "):
+        arg = orig_text.split(" ", 1)[1] if " " in orig_text else ""
+        do_zoom(chat_id, arg)
+        return
+    if text in ("holdmouse", "mousedown", "mouseup", "releasemouse"):
+        if text in ("holdmouse", "mousedown"):
+            do_mouse(chat_id, "hold", "")
+        else:
+            do_mouse(chat_id, "release", "")
+        return
+
+    # ----- Window / Apps -----
+    if text in ("buttons", "controls", "list buttons", "show buttons"):
+        ui_automation(chat_id, "list_buttons")
+        return
+    if text == "opened apps" or text in ("apps", "list apps", "available apps") :
+        if text == "apps" or text.startswith("list apps"):
+            ui_automation(chat_id, "available_apps", "list")
+        else:
+            # opened apps - we try enhanced handler too
+            if not handle_window_commands(chat_id, orig_text, text):
+                ui_automation(chat_id, "opened_apps")
+        return
+    if text in ("windows", "winlist", "list windows"):
+        handle_window_commands(chat_id, orig_text, text)
+        return
+    if text.startswith("open ") or text.startswith("start "):
+        # check if it's file command open? Already handled file? but open app takes precedence
+        # If argument looks like file path with \ or / and exists, maybe open file?
+        # For now treat as app launch
+        ui_automation(chat_id, "available_apps", orig_text[5:].strip() if text.startswith("open ") else orig_text[6:].strip())
+        return
+    if text.startswith("browser ") or text.startswith("openurl ") or text.startswith("open url "):
+        handle_window_commands(chat_id, orig_text, text)
+        return
+    if text.startswith("focus ") or text.startswith("activate ") or text.startswith("switch "):
+        handle_window_commands(chat_id, orig_text, text)
+        return
+    if text.startswith("close ") or text.startswith("killwindow "):
+        handle_window_commands(chat_id, orig_text, text)
+        return
+    if text in ("minimize", "maximize", "min", "max") or text.startswith("minimize ") or text.startswith("maximize "):
+        handle_window_commands(chat_id, orig_text, text)
+        return
+
+    # ----- File commands -----
+    if handle_file_commands(chat_id, orig_text, text):
+        return
+    # ----- System commands -----
+    if handle_system_commands(chat_id, orig_text, text):
+        return
+
+    # ----- Direct shell vs python -----
+    # explicit shell prefixes
+    explicit_shell = False
+    explicit_python = False
+    if text.startswith("cmd ") or text.startswith("exec ") or text.startswith("shell "):
+        explicit_shell = True
+        # strip prefix
+        if text.startswith("cmd "):
+            orig_text = orig_text[4:].strip()
+        elif text.startswith("exec "):
+            orig_text = orig_text[5:].strip()
+        else:
+            orig_text = orig_text[6:].strip()
+    elif text.startswith("py ") or text.startswith("python "):
+        explicit_python = True
+        if text.startswith("py "):
+            orig_text = orig_text[3:].strip()
+        else:
+            orig_text = orig_text[7:].strip()
+
+    is_shell = False
+    if explicit_shell:
+        is_shell = True
+    elif explicit_python:
+        is_shell = False
+    else:
+        # auto-detect: starts with / or known shell starters
+        shell_starters = ["pip ", "pip3 ", "npm ", "npx ", "git ", "python ", "py ", "node ", "yarn ", "cargo ", "dotnet ", "powershell", "pwsh ", "cmd ", "bash ", "sh ", "curl ", "wget ", "choco ", "winget ", "java ", "javac ", "go ", "rustc ", "docker ", "kubectl ", "terraform ", "aws ", "az ", "gcloud ", "ls ", "dir", "echo ", "cat ", "type ", "mkdir ", "rm ", "del ", "copy ", "move ", "cd ", "pwd", "whoami", "hostname", "set ", "ipconfig", "ifconfig", "netstat", "tasklist", "ps", "kill"]
+        if text.startswith("/"):
+            is_shell = True
+            orig_text = orig_text[1:].strip()
+        elif any(text.startswith(s) for s in shell_starters):
+            is_shell = True
+        else:
+            # Check for shell-like patterns: contains "&&" or "|" or ">"
+            # but default to python for safety as before
+            is_shell = False
+
+    run_command(chat_id, orig_text, is_python=not is_shell)
+
+
 def main():
     if not TOKEN:
         print("No TELEGRAM_BOT_TOKEN", flush=True)
@@ -2527,7 +3125,7 @@ def main():
     try:
         r = requests.get(f"{BASE}/getUpdates", params={"offset": -1}, timeout=10).json()
         offset = r["result"][0]["update_id"] + 1 if r.get("result") else 0
-    except:
+    except Exception:
         offset = 0
 
     print(f"Bot polling started. Allowed chat: {ALLOWED_CHAT_ID or 'any'} | CWD: {os.getcwd()}", flush=True)
@@ -2535,309 +3133,22 @@ def main():
     while True:
         try:
             updates = requests.get(f"{BASE}/getUpdates", params={"offset": offset, "timeout": 30}, timeout=40).json().get("result", [])
-            for upd in updates:
-                offset = upd["update_id"] + 1
-                msg = upd.get("message", {})
-                chat_id = msg.get("chat", {}).get("id")
-                if not chat_id or (ALLOWED_CHAT_ID and chat_id != ALLOWED_CHAT_ID):
-                    continue
-                # Once remote access is claimed, protect credentials from other
-                # chats' shell/file commands too (even if chat_id was not set).
-                if livestream_chat_id is not None and chat_id != livestream_chat_id:
-                    continue
-
-                # file uploads -> save to VM
-                if "document" in msg:
-                    download_file(chat_id, msg["document"]["file_id"], msg["document"].get("file_name", "file"))
-                    continue
-                elif "photo" in msg:
-                    download_file(chat_id, msg["photo"][-1]["file_id"], f"photo_{int(time.time())}.jpg")
-                    continue
-
-                orig_text = (msg.get("text") or "").strip()
-                if not orig_text:
-                    continue
-                text = orig_text.lower()
-
-                # ----- Help -----
-                if text in ("/start", "/help", "help", "?", "menu"):
-                    send_message(chat_id, WELCOME)
-                    continue
-                if text == "/stop":
-                    send_message(chat_id, "Stopping bot...")
-                    sys.exit(0)
-                if text in ("screen", "screenshot", "ss", "capture", "screen hd", "screen low", "screencap"):
-                    take_screenshot(chat_id, mode=text)
-                    continue
-                if text in ("livestream status", "live status", "stream status", "livestream url", "live url", "tunnel status", "tunnel url"):
-                    livestream_status(chat_id)
-                    continue
-                if text in ("livestream restart", "live restart", "stream restart", "restart stream", "restart livestream", "tunnel restart") or text in ("livestream reconnect", "reconnect"):
-                    livestream_restart(chat_id)
-                    continue
-                if text in ("livestream", "live", "stream", "remote", "desktop", "vs"):
-                    livestream(chat_id)
-                    continue
-                if text in ("stop stream", "stop livestream", "stop live", "close stream"):
-                    livestream_stop(chat_id)
-                    continue
-                if text in ("terminate", "killtask", "stop task", "cancel"):
-                    if current_process:
-                        try: current_process.terminate()
-                        except: pass
-                        send_message(chat_id, "Terminated running task.")
-                    else:
-                        send_message(chat_id, "No running task.")
-                    continue
-
-                # ----- Input: keyboard / mouse - prioritize these before file/system -----
-                # type / paste
-                if text.startswith("type ") or text.startswith("typepaste ") or text.startswith("paste ") or text.startswith("typefast "):
-                    # preserve case
-                    if text.startswith("typepaste "):
-                        do_type(chat_id, orig_text[10:].strip(), use_clipboard=True)
-                    elif text.startswith("paste "):
-                        do_type(chat_id, orig_text[6:].strip(), use_clipboard=True)
-                    elif text.startswith("typefast "):
-                        do_type(chat_id, orig_text[9:].strip(), use_clipboard=True)
-                    else: # type
-                        do_type(chat_id, orig_text[5:].strip(), use_clipboard=False)
-                    continue
-                if text.startswith("key ") or text.startswith("press ") or text.startswith("hotkey ") or text.startswith("keys ") or text.startswith("key:"):
-                    # extract after first space
-                    if text.startswith("key "):
-                        combo = orig_text[4:].strip()
-                    elif text.startswith("press "):
-                        combo = orig_text[6:].strip()
-                    elif text.startswith("hotkey "):
-                        combo = orig_text[7:].strip()
-                    elif text.startswith("keys "):
-                        combo = orig_text[5:].strip()
-                    else:
-                        combo = orig_text[4:].strip()
-                    do_key(chat_id, combo)
-                    continue
-                # hold / release for keys
-                if text.startswith("hold ") or text.startswith("release "):
-                    # hold/release via pyautogui keyDown/keyUp
-                    is_hold = text.startswith("hold ")
-                    key = orig_text[5:].strip() if is_hold else orig_text[8:].strip()
-                    try:
-                        pyautogui = _ensure_pyautogui()
-                        if pyautogui:
-                            if is_hold:
-                                pyautogui.keyDown(key)
-                                send_message(chat_id, f"Holding `{key}`")
-                            else:
-                                pyautogui.keyUp(key)
-                                send_message(chat_id, f"Released `{key}`")
-                    except Exception as e:
-                        send_message(chat_id, f"hold/release error: {e}")
-                    continue
-                # clipboard
-                if text in ("clip get", "clipboard", "clipboard get", "pasteclip", "clip"):
-                    do_clipboard(chat_id, "get")
-                    continue
-                if text.startswith("clip set ") or text.startswith("clipboard set ") or text.startswith("copyclip ") or text.startswith("copytext ") or text.startswith("setclip "):
-                    if text.startswith("clip set "):
-                        payload = orig_text[9:].strip()
-                    elif text.startswith("clipboard set "):
-                        payload = orig_text[14:].strip()
-                    elif text.startswith("copyclip "):
-                        payload = orig_text[9:].strip()
-                    elif text.startswith("copytext "):
-                        payload = orig_text[9:].strip()
-                    else: # setclip
-                        payload = orig_text[8:].strip()
-                    do_clipboard(chat_id, "set", payload)
-                    continue
-                if text in ("clearclip", "clip clear", "clipboard clear"):
-                    do_clipboard(chat_id, "clear")
-                    send_message(chat_id, "Clipboard cleared")
-                    continue
-                # stdin to running process
-                if text.startswith("input ") or text.startswith("sendinput ") or text.startswith("stdin ") or text == "input" or text == "stdin":
-                    payload = orig_text.split(" ",1)[1] if " " in orig_text else ""
-                    payload = payload.replace("\\n", "\n")
-                    if not payload and text in ("input", "stdin"):
-                        send_message(chat_id, "Usage: `input <text>` - sends text to running process stdin (for interactive commands)")
-                        continue
-                    if current_process and current_process.poll() is None:
-                        try:
-                            if current_process.stdin:
-                                current_process.stdin.write(payload + "\n")
-                                current_process.stdin.flush()
-                                send_message(chat_id, f"Sent input to process ({len(payload)} chars)")
-                            else:
-                                send_message(chat_id, "Process stdin not available")
-                        except Exception as e:
-                            send_message(chat_id, f"input error: {e}")
-                    else:
-                        send_message(chat_id, "No running interactive process. `input <text>` only works when a command is running that waits for input.")
-                    continue
-                # mouse commands
-                if text in ("pos", "position", "where", "mousepos", "mouse pos", "whereami mouse"):
-                    do_mouse(chat_id, "pos", "")
-                    continue
-                if text.startswith("move ") or text.startswith("mousemove "):
-                    arg = orig_text.split(" ",1)[1] if " " in orig_text else ""
-                    # distinguish mouse move (coords) vs file move (file paths)
-                    # mouse move is exactly two integers like "500 300"
-                    tokens = arg.strip().split()
-                    is_coords = len(tokens)==2 and all(tok.lstrip('-').isdigit() for tok in tokens)
-                    if is_coords:
-                        do_mouse(chat_id, "move", arg)
-                        continue
-                    # else fall through to file handler (mv/move for files)
-                    pass
-                if text.startswith("click ") or text == "click":
-                    arg = orig_text[6:].strip() if len(orig_text) > 5 else ""
-                    # detect coords vs name
-                    # if arg is coords like "100 200" then mouse click, else UI automation
-                    # We delegate to do_mouse which handles both, but for UI names containing numbers it may mis-handled
-                    # Use heuristic: if arg contains only digits/spaces/comma and 2 numbers -> coords
-                    coords = re.findall(r'-?\d+', arg)
-                    if len(coords) >= 2 and re.match(r'^[\d\s,\.x]+$', arg):
-                        do_mouse(chat_id, "click", arg)
-                    elif arg:
-                        # try to see if it's clearly coords with maybe "x"? For safety try do_mouse and fallback to UI
-                        if len(coords)>=2:
-                            do_mouse(chat_id, "click", arg)
-                        else:
-                            ui_automation(chat_id, "click", arg)
-                    else:
-                        do_mouse(chat_id, "click", "")
-                    continue
-                if text.startswith("rclick") or text.startswith("rightclick") or text.startswith("right click"):
-                    # extract args after keyword
-                    m = re.match(r'^(r?click|rightclick|right click)\s*(.*)', text)
-                    arg_orig = ""
-                    if " " in orig_text:
-                        # find first space
-                        arg_orig = orig_text.split(" ",1)[1]
-                        # For "right click ..." need to handle "right click 100 200" -> orig_text after "right click "
-                        if text.startswith("right click"):
-                            arg_orig = orig_text[12:].strip()
-                        elif text.startswith("rightclick"):
-                            arg_orig = orig_text[11:].strip()
-                        elif text.startswith("rclick"):
-                            arg_orig = orig_text[7:].strip()
-                    do_mouse(chat_id, "rclick", arg_orig)
-                    continue
-                if text.startswith("double click ") or text.startswith("doubleclick ") or text.startswith("dclick ") or text.startswith("dblclick "):
-                    if text.startswith("double click "):
-                        arg = orig_text[13:].strip()
-                    elif text.startswith("doubleclick "):
-                        arg = orig_text[12:].strip()
-                    elif text.startswith("dclick "):
-                        arg = orig_text[7:].strip()
-                    else:
-                        arg = orig_text[9:].strip()
-                    do_mouse(chat_id, "doubleclick", arg)
-                    continue
-                if text.startswith("drag "):
-                    arg = orig_text[5:].strip()
-                    do_mouse(chat_id, "drag", arg)
-                    continue
-                if text.startswith("scroll ") or text.startswith("wheel ") or text == "scroll" or text == "wheel":
-                    arg = orig_text.split(" ",1)[1] if " " in orig_text else ""
-                    do_mouse(chat_id, "scroll", arg)
-                    continue
-                if text == "zoom" or text.startswith("zoom "):
-                    arg = orig_text.split(" ", 1)[1] if " " in orig_text else ""
-                    do_zoom(chat_id, arg)
-                    continue
-                if text in ("holdmouse", "mousedown", "mouseup", "releasemouse"):
-                    if text in ("holdmouse", "mousedown"):
-                        do_mouse(chat_id, "hold", "")
-                    else:
-                        do_mouse(chat_id, "release", "")
-                    continue
-
-                # ----- Window / Apps -----
-                if text in ("buttons", "controls", "list buttons", "show buttons"):
-                    ui_automation(chat_id, "list_buttons")
-                    continue
-                if text == "opened apps" or text in ("apps", "list apps", "available apps") :
-                    if text == "apps" or text.startswith("list apps"):
-                        ui_automation(chat_id, "available_apps", "list")
-                    else:
-                        # opened apps - we try enhanced handler too
-                        if not handle_window_commands(chat_id, orig_text, text):
-                            ui_automation(chat_id, "opened_apps")
-                    continue
-                if text in ("windows", "winlist", "list windows"):
-                    handle_window_commands(chat_id, orig_text, text)
-                    continue
-                if text.startswith("open ") or text.startswith("start "):
-                    # check if it's file command open? Already handled file? but open app takes precedence
-                    # If argument looks like file path with \ or / and exists, maybe open file?
-                    # For now treat as app launch
-                    ui_automation(chat_id, "available_apps", orig_text[5:].strip() if text.startswith("open ") else orig_text[6:].strip())
-                    continue
-                if text.startswith("browser ") or text.startswith("openurl ") or text.startswith("open url "):
-                    handle_window_commands(chat_id, orig_text, text)
-                    continue
-                if text.startswith("focus ") or text.startswith("activate ") or text.startswith("switch "):
-                    handle_window_commands(chat_id, orig_text, text)
-                    continue
-                if text.startswith("close ") or text.startswith("killwindow "):
-                    handle_window_commands(chat_id, orig_text, text)
-                    continue
-                if text in ("minimize", "maximize", "min", "max") or text.startswith("minimize ") or text.startswith("maximize "):
-                    handle_window_commands(chat_id, orig_text, text)
-                    continue
-
-                # ----- File commands -----
-                if handle_file_commands(chat_id, orig_text, text):
-                    continue
-                # ----- System commands -----
-                if handle_system_commands(chat_id, orig_text, text):
-                    continue
-
-                # ----- Direct shell vs python -----
-                # explicit shell prefixes
-                explicit_shell = False
-                explicit_python = False
-                if text.startswith("cmd ") or text.startswith("exec ") or text.startswith("shell "):
-                    explicit_shell = True
-                    # strip prefix
-                    if text.startswith("cmd "):
-                        orig_text = orig_text[4:].strip()
-                    elif text.startswith("exec "):
-                        orig_text = orig_text[5:].strip()
-                    else:
-                        orig_text = orig_text[6:].strip()
-                elif text.startswith("py ") or text.startswith("python "):
-                    explicit_python = True
-                    if text.startswith("py "):
-                        orig_text = orig_text[3:].strip()
-                    else:
-                        orig_text = orig_text[7:].strip()
-
-                is_shell = False
-                if explicit_shell:
-                    is_shell = True
-                elif explicit_python:
-                    is_shell = False
-                else:
-                    # auto-detect: starts with / or known shell starters
-                    shell_starters = ["pip ", "pip3 ", "npm ", "npx ", "git ", "python ", "py ", "node ", "yarn ", "cargo ", "dotnet ", "powershell", "pwsh ", "cmd ", "bash ", "sh ", "curl ", "wget ", "choco ", "winget ", "java ", "javac ", "go ", "rustc ", "docker ", "kubectl ", "terraform ", "aws ", "az ", "gcloud ", "ls ", "dir", "echo ", "cat ", "type ", "mkdir ", "rm ", "del ", "copy ", "move ", "cd ", "pwd", "whoami", "hostname", "set ", "env", "ipconfig", "ifconfig", "netstat", "tasklist", "ps", "kill"]
-                    if text.startswith("/"):
-                        is_shell = True
-                        orig_text = orig_text[1:].strip()
-                    elif any(text.startswith(s) for s in shell_starters):
-                        is_shell = True
-                    else:
-                        # Check for shell-like patterns: contains "&&" or "|" or ">"
-                        # but default to python for safety as before
-                        is_shell = False
-
-                run_command(chat_id, orig_text, is_python=not is_shell)
-
         except Exception as e:
             print(f"Main loop error: {e}", flush=True)
             time.sleep(5)
+            continue
+        for upd in updates:
+            try:
+                update_id = upd.get("update_id") if isinstance(upd, dict) else None
+                if isinstance(update_id, int):
+                    offset = update_id + 1
+                _handle_telegram_update(upd)
+            except Exception as e:
+                # Isolate failures per update: previously an escaping
+                # handler aborted the whole batch (offset already past
+                # the current update), silently dropping every later
+                # command in that fetch.
+                print(f"Update handler error: {e}", flush=True)
 
 
 if __name__ == "__main__":

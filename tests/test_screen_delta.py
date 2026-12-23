@@ -10,7 +10,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO / ".github"))
@@ -237,6 +236,57 @@ class ScreenHubTests(unittest.TestCase):
         self.hub.stop()
         time.sleep(0.2)
         self.assertFalse(self.hub.thread and self.hub.thread.is_alive())
+
+
+class ScreenHubIdleTests(unittest.TestCase):
+    """No viewer polling for >30s must stop screen capture entirely."""
+
+    def test_capture_stops_when_no_client_has_polled(self):
+        clock = FakeClock()
+        calls = []
+
+        class FakeEncoder:
+            width = 0
+            height = 0
+
+            def reset(self):
+                pass
+
+            def encode(self, frame, scale_to=None):
+                return []
+
+            def full_frame(self, frame, scale_to=None):
+                return []
+
+        def capture():
+            calls.append(1)
+            return object()
+
+        hub = screen_delta.ScreenHub(capture, encoder=FakeEncoder(), clock=clock)
+        hub.start()
+        try:
+            # Construction grants a 30s grace period (clock still at t0);
+            # jump past it and give the writer time to notice.
+            clock.advance(31.0)
+            time.sleep(0.5)
+            idle_count = len(calls)
+            time.sleep(0.5)
+            self.assertEqual(len(calls), idle_count, "capture must stop while no client polls")
+
+            hub.note_client()
+            self.assertTrue(
+                self.wait_until(lambda: len(calls) > idle_count),
+                "capture must resume once a client is seen again")
+        finally:
+            hub.stop()
+
+    def wait_until(self, predicate, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return True
+            time.sleep(0.02)
+        return predicate()
 
 
 @unittest.skipIf(cv2 is None, "opencv is required")

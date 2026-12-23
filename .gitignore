@@ -5,3 +5,10 @@ __pycache__/
 # Local PhoneFS downloads, configs and credentials must not be committed.
 .phonefs/
 phonefs-runtime/
+# Artifacts created in the working directory at runtime (screenshots,
+# Telegram uploads/downloads, generated archives) must not be committed.
+screenshot_*.png
+screenshot_*.jpg
+downloaded_file
+*.zip
+!tools/*.zip

@@ -1,0 +1,14 @@
+# Runtime dependencies for the Windows Telegram Runner workflow.
+# Pinned so a new upstream release cannot silently break (or compromise)
+# a 6-hour session: to upgrade, bump a version here deliberately and run
+# the test suite. Keep requirements-dev.txt in sync for shared packages.
+requests==2.34.2
+mss==10.2.0
+numpy==2.4.6
+opencv-python-headless==5.1.0.95
+Flask==3.1.3
+Pillow==13.0.0
+uiautomation==2.0.29
+PyAutoGUI==0.9.54
+psutil==7.2.2
+pyperclip==1.11.0

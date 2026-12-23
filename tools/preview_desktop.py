@@ -164,10 +164,20 @@ class FakePyAutoGUI:
     PAUSE = 0.0
 
     def scroll(self, amount):
-        MODEL.scroll(int(amount))
+        MODEL.scroll(self._to_notches(amount))
 
     def hscroll(self, amount):
-        MODEL.hscroll(int(amount))
+        MODEL.hscroll(self._to_notches(amount))
+
+    @staticmethod
+    def _to_notches(amount):
+        # On Windows the runner scales notches to WHEEL_DELTA units
+        # (multiples of 120) before calling pyautogui; the fake desktop
+        # thinks in notches, so convert those multiples back.
+        amount = int(amount)
+        if amount and amount % 120 == 0:
+            return amount // 120
+        return amount
 
     def moveTo(self, x, y, duration=0):
         MODEL.move_to(x, y)

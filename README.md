@@ -4,8 +4,9 @@ Telegram-controlled GitHub Actions Windows VM — now with **full remote desktop
 
 ## Quick Start
 
-1. Add secret `TELEGRAM_BOT_TOKEN` in repo Settings → Secrets
-2. Run workflow **Telegram Runner** via Actions → Run workflow (optionally set Allowed Chat ID)
+1. Create the bot token: in Telegram, message **@BotFather**, send `/newbot`, choose a name and username, and copy the token it replies with. Add it as the repo secret `TELEGRAM_BOT_TOKEN` in repo Settings → Secrets → Actions. Never commit the token.
+2. Find your numeric chat ID (recommended, see the note below): send any message (e.g. `/start`) to your new bot, then open `https://api.telegram.org/bot<YOUR_TOKEN>/getUpdates` in a browser and read `result[].message.chat.id` — that number (group chats are negative) is your `ALLOWED_CHAT_ID`. Paste **only the number** wherever the workflow asks for it; an `@username` is not accepted.
+3. Run workflow **Telegram Runner** via Actions → Run workflow (optionally set Allowed Chat ID)
 3. In Telegram, send `/start` to your bot → get full help
 4. Send `livestream` → screen sharing **and PhoneFS** start automatically. Telegram receives both public links, the VM username/user ID, and a newly generated PhoneFS password. No ZIP download, BAT setup, or password copying on the VM is needed.
 
@@ -73,14 +74,14 @@ The picture is **not** a stream of full JPEG frames any more (that re-sent the w
 * the browser long-polls `/frames?seq=N` and downloads only the rectangles from `/tile`, drawing them on a canvas it keeps locally;
 * a static screen therefore transfers **nothing** (a tiny heartbeat every 5 s keeps the poll alive), and a reconnecting phone resumes from the last full frame instead of starting over;
 * the mouse pointer is drawn into the frame, so you can see where a click will land;
-* **Data: Normal / Saver** in the toolbar stops polling entirely after a few quiet seconds (handy on mobile data); touching the screen wakes it instantly. The header/fps chip shows tiles drawn and KB received, and `/stats` reports the server side.
+* **Data: Normal / Saver** in the toolbar drops to one tiny check about once a second after a few quiet seconds instead of holding a 20-second long-poll (handy on mobile data); touching the screen wakes it within about a second. The header/fps chip shows tiles drawn and KB received, and `/stats` reports the server side.
 
 Resolution still follows the zoom level (Auto): it is capped at 960 px wide by default, up to 1600 while zoomed in, because a zoomed-in view needs real pixels more than an idle view does.
 
 #### Try the gestures without a VM
 
 ```sh
-pip install flask pillow numpy
+python -m pip install -r requirements-dev.txt
 python tools/preview_desktop.py --port 8000
 ```
 
@@ -90,7 +91,7 @@ This serves the real viewer against a drawn fake desktop, so swiping, pinching, 
 node tools/simulate_swipe.js          # what a phone swipe actually sends
 ```
 
-That drives the real `desktop_client.html` script in Node with a fake DOM and a virtual clock, reproduces a 240 px one-finger swipe on a 390x780 phone view, and prints every request the viewer made: it must be exactly **one** pointer park (on touch-down, no `x_ratio` on the wheel requests afterwards), the wheel sum must equal the finger travel (factor 1.000), and no click/drag may be produced.
+That drives the real `desktop_client.html` script in Node with a fake DOM and a virtual clock, reproduces a 240 px one-finger swipe on a 390x780 phone view, and prints every request the viewer made: it must be exactly **one** pointer park (on touch-down, no `x_ratio` on the wheel requests afterwards), the wheel sum must equal the finger travel (factor 1.000), and no click/drag may be produced. The script asserts all of this — it exits non-zero when a check fails — and CI runs it on every push/PR.
 
 ### 📁 File Manager (Telegram)
 - `pwd`, `ls [path]`, `cat <file>`, `get <file>` (sends file), `mkdir`, `rm`, `mv <src> <dst>`, `cp <src> <dst>`, `write <file> <text>`, `append <file> <text>`, `find <pattern>`, `tree`, `du`, `zip`, `unzip`, `wget <url>`, `cd <path>`
@@ -143,9 +144,25 @@ sysinfo
 ### Tests
 
 ```sh
-python -m pip install requests
+python -m pip install -r requirements-dev.txt
 python -m unittest discover -s tests -v
+ruff check .
+node tools/simulate_swipe.js
 ```
+
+`requirements-dev.txt` matters: `requests` alone is not enough (`runner.py` imports it at startup, and the screen-delta tests need NumPy/OpenCV — without OpenCV those 21 tests skip instead of running). The runtime workflow installs the pinned `requirements.txt` on Windows with Python 3.12, the same version CI uses. Nothing here needs a Telegram token, a real desktop, or a tunnel; the Windows-only helpers (`pyautogui`, `uiautomation`, `mss`) are stubbed or mocked.
+
+### Troubleshooting
+
+| Symptom | Likely cause / fix |
+|---|---|
+| Actions run dies immediately with `ALLOWED_CHAT_ID must be a numeric...` | You pasted a username or text with spaces. Use only the numeric `chat.id` from `getUpdates` (step 2 above). |
+| `No TELEGRAM_BOT_TOKEN` and the run exits | The secret is missing or misnamed. It must be exactly `TELEGRAM_BOT_TOKEN` under Settings → Secrets → Actions. |
+| Bot never replies | Check you messaged the right bot username, and (if `ALLOWED_CHAT_ID` is set) that the chat ID matches — other chats are silently ignored. |
+| Screen link shows 502 / stuck page on first open | Wait a few seconds and refresh; the runner verifies the public link before sending it and replaces it automatically if it stops answering (`livestream status` shows reachability). |
+| PhoneFS fails but screen sharing works | They are independent on purpose: send `livestream` again to retry PhoneFS, and check the run log for the pinned-package checksum message. |
+| cloudflared checksum mismatch in the workflow log | The pinned download changed unexpectedly; do not bypass the check — update the pinned version/hash in `.github/workflows/telegram-runner.yml` after verifying the new release. |
+
 
 The tests do not need a Telegram token or a public tunnel. They cover the pinned installer, checksum rejection, port fallback, private credential delivery, startup login verification, idempotent starts, fresh passwords on restart, stop/cancellation cleanup, and Telegram command routing. They also pin the tunnel lifecycle: an announced link must have answered the public probe first (`HTTP 502`, a dropped connection or another app's answer all count as unreachable), an unreachable link is never announced, and a link that stops answering is replaced with a new one. `tests/test_desktop_gestures.py` additionally pins the viewer's gestures: a swipe must produce wheel events and never press a mouse button, pixel deltas must survive as wheel notches, pinch zoom must be client side, and the desktop `zoom` command must step through Ctrl+plus/minus. Run the updated workflow on Windows for the final live Telegram/Cloudflare check.
 

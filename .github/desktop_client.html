@@ -609,6 +609,7 @@ function applySize(w, h){
   ctx.fillRect(0, 0, w, h);
   haveSize = true;
   pictureReady = false;
+  invalidateTiles();   // tiles decoded for the old size must never draw
   // A change of picture size (HD Auto/High/Low) changes the fit.
   computeFit();
   if (zoom <= fitScale * 1.02) fitView(); else { clampPan(); applyView(); }
@@ -634,38 +635,104 @@ function decodeBlob(blob){
   });
 }
 
-function loadRect(rect, seq){
+/* ---- ordered tile delivery ----------------------------------------
+ * Tiles are fetched in parallel, but payloads must be *drawn* in the
+ * order they arrived: a slow older patch finishing after a newer one
+ * used to overwrite it with stale pixels (and on a static screen no
+ * later update corrected it). Each payload becomes a batch; batches
+ * draw strictly in arrival order once every tile in them has settled
+ * (a failed/timed-out tile counts as settled so one bad fetch cannot
+ * wedge the picture). A full frame or an expired tile invalidates all
+ * older generations: their queued fetches are dropped and in-flight
+ * completions are discarded instead of drawing over the new picture. */
+var tileGen = 0;
+var nextBatchId = 1;
+var nextDrawBatch = 1;
+var tileBatches = {};
+
+function invalidateTiles(){
+  tileGen++;
+  nextDrawBatch = nextBatchId;
+  tileBatches = {};
+  pending.length = 0;
+}
+
+function loadRectDecoded(rect, seq){
   var url = '/tile?s=' + seq + '&i=' + rect.i;
-  return fetch(url, {cache: 'force-cache'})
-    .then(function(res){
-      if (!res.ok) throw new Error('tile ' + res.status);
-      return res.blob();
-    })
-    .then(function(blob){
-      bytesIn += blob.size || 0;
-      return decodeBlob(blob);
-    })
-    .then(function(decoded){
-      ctx.drawImage(decoded.img, rect.x, rect.y, rect.w, rect.h);
-      decoded.close();
-      drawn++;
-      lastDrawAt = now();
-      if (!pictureReady){ pictureReady = true; stEl.textContent = screenW + 'x' + screenH + ' | Live'; }
-      updateStats();
-    });
-}
-function requestTile(rect, seq){
-  if (inFlight >= MAX_PARALLEL){ pending.push({rect: rect, seq: seq}); return; }
-  inFlight++;
-  loadRect(rect, seq).catch(function(err){
-    // An expired rectangle means the client fell behind: resync.
-    if (String(err && err.message).indexOf('410') >= 0) lastSeq = 0;
-  }).then(function(){
-    inFlight--;
-    var next = pending.shift();
-    if (next) requestTile(next.rect, next.seq);
+  var work;
+  try {
+    work = fetch(url, {cache: 'force-cache'})
+      .then(function(res){
+        if (!res.ok) throw new Error('tile ' + res.status);
+        return res.blob();
+      })
+      .then(function(blob){
+        bytesIn += blob.size || 0;
+        return decodeBlob(blob);
+      });
+  } catch (err) {
+    work = Promise.reject(err);
+  }
+  var timeout = new Promise(function(resolve, reject){
+    setTimeout(function(){ reject(new Error('tile timeout')); }, 20000);
   });
+  return Promise.race([work, timeout]);
 }
+
+function drawReadyBatches(){
+  var drewAny = false;
+  var batch;
+  while ((batch = tileBatches[nextDrawBatch]) && batch.remaining <= 0){
+    delete tileBatches[nextDrawBatch];
+    nextDrawBatch++;
+    if (batch.gen !== tileGen) continue;
+    for (var i = 0; i < batch.items.length; i++){
+      var item = batch.items[i];
+      if (!item.decoded) continue;
+      ctx.drawImage(item.decoded.img, item.rect.x, item.rect.y, item.rect.w, item.rect.h);
+      item.decoded.close();
+      drawn++;
+      drewAny = true;
+    }
+  }
+  if (drewAny){
+    lastDrawAt = now();
+    if (!pictureReady){ pictureReady = true; stEl.textContent = screenW + 'x' + screenH + ' | Live'; }
+  }
+  updateStats();
+}
+
+function finishTile(job, decoded, err){
+  inFlight--;
+  if (err && String(err && err.message).indexOf('410') >= 0){
+    // An expired rectangle means the client fell behind: resync.
+    lastSeq = 0;
+    invalidateTiles();
+    if (decoded) decoded.close();
+  } else if (job.gen === tileGen && tileBatches[job.batchId]){
+    var batch = tileBatches[job.batchId];
+    batch.items.push({rect: job.rect, decoded: decoded});
+    batch.remaining--;
+    drawReadyBatches();
+  } else if (decoded) {
+    decoded.close();   // stale generation: free the bitmap, draw nothing
+  }
+  pumpTiles();
+}
+
+function pumpTiles(){
+  while (inFlight < MAX_PARALLEL && pending.length){
+    var job = pending.shift();
+    if (job.gen !== tileGen) continue;   // dropped by a resync; never fetched
+    inFlight++;
+    loadRectDecoded(job.rect, job.seq).then(function(decoded){
+      finishTile(job, decoded, null);
+    }, function(err){
+      finishTile(job, null, err);
+    });
+  }
+}
+
 function updateStats(){
   if (flash.timer) return;
   fpsEl.textContent = drawn + ' tiles | ' + Math.round(bytesIn / 1024) + ' KB' +
@@ -677,14 +744,19 @@ function handlePayload(payload){
   if (!payload) return;
   if (payload.w && payload.h) applySize(payload.w, payload.h);
   if (payload.full){
+    invalidateTiles();
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     pictureReady = false;
   }
   if (payload.r && payload.r.length){
     dirtySince = now();
+    var batchId = nextBatchId++;
+    tileBatches[batchId] = {gen: tileGen, remaining: payload.r.length, items: []};
     for (var i = 0; i < payload.r.length; i++){
-      requestTile(payload.r[i], payload.r[i].s || payload.seq);
+      pending.push({rect: payload.r[i], seq: payload.r[i].s || payload.seq,
+                    batchId: batchId, gen: tileGen});
     }
+    pumpTiles();
   }
   if (typeof payload.seq === 'number') lastSeq = payload.seq;
 }

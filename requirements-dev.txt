@@ -1,0 +1,13 @@
+# Dependencies for running the offline test suite and the local preview
+# on any platform (Linux/macOS/Windows). The Windows-only packages from
+# requirements.txt (uiautomation, PyAutoGUI, ...) are stubbed or mocked
+# in tests, so they are deliberately not listed here.
+#
+#   python -m pip install -r requirements-dev.txt
+#   python -m unittest discover -s tests -v
+requests==2.34.2
+numpy==2.4.6
+opencv-python-headless==5.1.0.95
+Flask==3.1.3
+Pillow==13.0.0
+ruff==0.17.8

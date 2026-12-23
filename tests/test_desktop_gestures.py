@@ -11,7 +11,6 @@ the fixed behaviour:
 """
 
 import importlib.util
-import math
 import sys
 import types
 import unittest
@@ -172,6 +171,15 @@ class ViewerPageTests(unittest.TestCase):
         self.assertIn("touch-action:none", self.page)
         self.assertIn("gesturestart", self.page)
         self.assertIn("overscroll-behavior:none", self.page)
+
+    def test_tiles_are_drawn_in_payload_order(self):
+        # Parallel tile fetches must not be able to draw out of order:
+        # batches are delivered strictly in arrival order and a full
+        # frame invalidates older generations.
+        self.assertIn("tileBatches", self.page)
+        self.assertIn("nextDrawBatch", self.page)
+        self.assertIn("invalidateTiles", self.page)
+        self.assertIn("drawReadyBatches", self.page)
 
     def test_long_press_and_tap_are_distinguished(self):
         self.assertIn("LONG_PRESS_MS", self.page)
@@ -358,9 +366,43 @@ class InputRouteTests(unittest.TestCase):
         self.assertTrue([c for c in self.gui.calls if c[0] == "scroll"])
 
     def test_legacy_notch_scroll_still_works(self):
-        response = self.post({"action": "scroll", "amount": -300})
+        # Legacy {"amount": N} callers sent wheel *units* (300 = 2.5
+        # notches). On Windows that must reach pyautogui as whole
+        # WHEEL_DELTA steps (rounded to 3 notches = -360), not the raw
+        # -300 which Windows only partially honours.
+        with mock.patch.object(runner, "WHEEL_UNITS_PER_NOTCH", 120):
+            response = self.post({"action": "scroll", "amount": -300})
+            self.assertTrue(response.get_json()["ok"])
+            self.assertIn(("scroll", -360), self.gui.calls)
+
+    def test_legacy_small_amount_is_treated_as_notches(self):
+        # Small legacy amounts are notch counts: `scroll up 3` used to
+        # send dwData=3 to Windows, which silently dropped it (< 120).
+        with mock.patch.object(runner, "WHEEL_UNITS_PER_NOTCH", 120):
+            response = self.post({"action": "scroll", "amount": 3})
+            self.assertTrue(response.get_json()["ok"])
+            self.assertIn(("scroll", 360), self.gui.calls)
+
+    def test_input_coordinates_are_clamped_to_the_screen(self):
+        response = self.post({"action": "click", "x_ratio": 1.5, "y_ratio": -0.5})
         self.assertTrue(response.get_json()["ok"])
-        self.assertIn(("scroll", -300), self.gui.calls)
+        self.assertIn(("click", 1919, 0), self.gui.calls)
+
+    def test_input_nan_coordinates_do_not_click_outside(self):
+        response = self.post({"action": "click", "x_ratio": float("nan"), "y_ratio": 0.5})
+        self.assertTrue(response.get_json()["ok"])
+        self.assertIn(("click", None, None), self.gui.calls)
+
+    def test_drag_endpoints_are_clamped(self):
+        self.post({"action": "drag", "x_ratio": 2.0, "y_ratio": -1.0,
+                   "x2_ratio": -3.0, "y2_ratio": 1.2})
+        self.assertIn(("dragTo", 0, 1079), self.gui.calls)
+
+    def test_type_text_over_the_limit_is_rejected(self):
+        too_long = "x" * (runner.MAX_INPUT_TEXT_CHARS + 1)
+        response = self.post({"action": "type", "text": too_long})
+        self.assertFalse(response.get_json()["ok"])
+        self.assertEqual([c for c in self.gui.calls if c[0] == "write"], [])
 
     def test_mouse_drag_is_still_available_on_desktop(self):
         self.post({"action": "drag", "x_ratio": 0.1, "y_ratio": 0.1,

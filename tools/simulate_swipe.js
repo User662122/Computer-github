@@ -194,4 +194,32 @@ function settle() { return runTimers(); }
       console.log(key + ': ' + JSON.stringify(value));
     });
   }
+
+  // Assertions: this script is also run by CI, so a regression must make
+  // it exit non-zero instead of merely printing numbers nobody checks.
+  var failures = [];
+  if (result.pointerRequestsOnTouchDown !== 1) {
+    failures.push('expected exactly 1 pointer park on touch-down, got ' + result.pointerRequestsOnTouchDown);
+  }
+  if (result.pointerRequestsTotal !== 1) {
+    failures.push('expected exactly 1 pointer request in total, got ' + result.pointerRequestsTotal);
+  }
+  if (result.scrollRequests < 1) {
+    failures.push('expected at least 1 scroll request, got ' + result.scrollRequests);
+  }
+  if (result.dragRequests !== 0) {
+    failures.push('a swipe must never drag, got ' + result.dragRequests + ' drag request(s)');
+  }
+  if (result.clickRequests !== 0) {
+    failures.push('a swipe must never click, got ' + result.clickRequests + ' click request(s)');
+  }
+  if (Math.abs(result.wheelAsFractionOfFingerTravel - 1) > 0.01) {
+    failures.push('wheel travel must equal finger travel (factor 1.000), got ' + result.wheelAsFractionOfFingerTravel);
+  }
+  if (failures.length) {
+    console.error('simulate_swipe checks FAILED:\n - ' + failures.join('\n - '));
+    process.exitCode = 1;
+  } else {
+    console.error('simulate_swipe checks passed');
+  }
 })();
